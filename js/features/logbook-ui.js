@@ -1041,7 +1041,7 @@
                 await this._unmounting;
                 const current = await L.isMounted(this.repoId, this.mountRoot());
                 if (current.mounted || ['activating', 'deactivating', 'failed'].includes(current.activeState))
-                    await L.unmount(this.repoId, this.mountRoot());
+                    await L.unmount(this.repoId, this.mountRoot()).catch(() => null);
                 this.reader = 'none';
                 this.mountPoint = '';
                 this.fallbackReason = '';
@@ -1391,6 +1391,14 @@
                 }
 
                 try {
+                    const targetPoint = L.mountPoint(this.repoId, this.mountRoot());
+                    if (typeof L.isMountInsideRepo === 'function' &&
+                        L.isMountInsideRepo(targetPoint, this.repoUrl())) {
+                        throw fail('Cannot mount at ' + targetPoint + ' because it is inside the ' +
+                            'repository directory (' + this.repoUrl() + '). Choose a Snapshot mount ' +
+                            'folder outside the repository in Settings.');
+                    }
+
                     await this._unmounting;
                     const state = await L.isMounted(this.repoId, this.mountRoot());
                     if (!state.mounted) {
@@ -1426,19 +1434,24 @@
                             mountRoot: this.mountRoot()
                         });
                     }
-                    this.mountPoint = L.mountPoint(this.repoId, this.mountRoot());
+                    this.mountPoint = targetPoint;
 
                     // The unit is running; that is not the same as FUSE serving a
                     // tree. Listing now races the mount and reports a missing path
                     // for a snapshot that is perfectly fine.
                     this.busyLabel = 'Waiting for the snapshot to appear…';
-                    const ready = await L.waitForMount(this.mountPoint, {});
+                    const ready = await L.waitForMount(this.mountPoint, { repoId: this.repoId });
                     if (!ready) {
+                        const detail = typeof L.readMountFailure === 'function'
+                            ? await L.readMountFailure(this.repoId)
+                            : '';
                         // Stop the unit directly: `this.reader` is not yet 'mount',
                         // so releaseMount() alone would skip stopping it and leak
                         // the transient service.
                         await L.unmount(this.repoId, this.mountRoot()).catch(() => null);
-                        const reason = 'the snapshot did not appear in the mount in time';
+                        const reason = detail || 'the snapshot did not appear in the mount in time';
+                        if (E && typeof E.logPluginError === 'function')
+                            E.logPluginError('logbook:mount', fail(reason));
                         if (this.logbookRequireMount) {
                             this.reader = 'none';
                             this.mountPoint = '';

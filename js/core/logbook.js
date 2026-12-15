@@ -466,6 +466,19 @@
         return normalizeMountRoot(mountRoot) + '/' + Secrets.validateRepoId(repoIdOf(repoId));
     }
 
+    // Pure: restic refuses to mount a local repository inside itself (FUSE deadlock).
+    // Catching it up front gives an immediate, actionable error instead of waiting
+    // 30 seconds for a mount directory that restic refused to create.
+    function isMountInsideRepo(point, repoUrl) {
+        const p = str(point).trim().replace(/\/+$/, '');
+        let r = str(repoUrl).trim();
+        if (r.startsWith('local:')) r = r.slice(6);
+        if (!p || !r || r.charAt(0) !== '/') return false;
+        r = r.replace(/\/+$/, '');
+        if (!r) return false;
+        return p === r || p.startsWith(r + '/');
+    }
+
     // ---- relative labels ----------------------------------------------------
 
     // Thresholds are exclusive upper bounds on the absolute distance, chosen so
@@ -727,21 +740,48 @@
         };
     }
 
-    // Resolves true once the snapshots directory is there, false on timeout.
-    // Never rejects: the caller's answer to "not ready" is to fall back to the
-    // slower reader, which is a better outcome than an error about a missing path.
+    // Resolves true once the snapshots directory is there, false on timeout or
+    // early unit exit. Never rejects: the caller decides whether to report the
+    // failure or fall back to the slower reader.
     function waitForMount(point, opts) {
         const o = waitOptions(opts);
+        const repoId = opts && opts.repoId ? opts.repoId : null;
         if (!hasCockpit() || typeof cockpit.spawn !== 'function') return Promise.resolve(false);
         const argv = readyArgv(str(point).replace(/\/+$/, '') + '/' + SNAPSHOT_DIR);
         const deadline = Date.now() + o.timeoutMs;
+        let checks = 0;
         const attempt = () => cockpit.spawn(argv, { superuser: 'require', err: 'message' })
             .then(() => true)
             .catch(() => {
+                checks += 1;
                 if (Date.now() >= deadline) return false;
-                return new Promise((resolve) => setTimeout(resolve, o.intervalMs)).then(attempt);
+                const checkUnit = (repoId && checks >= 2 && bus())
+                    ? isMounted(repoId).then((st) => st && (st.failed || st.activeState === 'inactive'))
+                        .catch(() => false)
+                    : Promise.resolve(false);
+                return checkUnit.then((dead) => {
+                    if (dead) return false;
+                    return new Promise((resolve) => setTimeout(resolve, o.intervalMs)).then(attempt);
+                });
             });
         return attempt();
+    }
+
+    // Read the last error line from a failed mount unit's journal so the UI can
+    // tell the user WHY restic refused to mount instead of saying "timed out".
+    function readMountFailure(repoId) {
+        return Promise.resolve().then(() => {
+            if (!hasCockpit() || typeof cockpit.spawn !== 'function') return '';
+            const unit = mountUnitService(repoId);
+            return cockpit.spawn(
+                ['journalctl', '-u', unit, '-n', '6', '--no-pager', '-o', 'cat'],
+                { superuser: 'require', err: 'message' }
+            ).then((out) => {
+                const lines = str(out).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+                const fatal = lines.slice().reverse().find((l) => /^fatal:|error:/i.test(l));
+                return fatal || (lines.length ? lines[lines.length - 1] : '');
+            }).catch(() => '');
+        }).catch(() => '');
     }
 
     // Is the kernel still holding a mountpoint nobody is serving?
@@ -805,12 +845,25 @@
             .then(() => spawnQuiet(['systemctl', 'reset-failed', unit]).catch(() => null));
     }
 
+    // Remove an empty mountpoint directory left behind after unmount. `rmdir`
+    // only removes empty directories, so it can never delete user data or an
+    // active mount.
+    function removeEmptyMountDir(target) {
+        if (!hasCockpit() || typeof cockpit.spawn !== 'function') return Promise.resolve(false);
+        return spawnQuiet(['rmdir', str(target)]).then(() => true).catch(() => false);
+    }
+
     function mount(opts) {
         return Promise.resolve().then(() => {
             const o = opts || {};
             const repoId = Secrets.validateRepoId(repoIdOf(o.repoId !== undefined ? o.repoId : o.repo));
             const point = o.mountPoint || mountPoint(repoId, o.mountRoot);
             const argv = buildMountArgv(o);
+            if (isMountInsideRepo(point, o.repoUrl)) {
+                throw fail('Cannot mount at ' + point + ' because it is inside the repository directory (' +
+                    o.repoUrl + '). Choose a Snapshot mount folder outside the repository in Settings.',
+                    { op: 'mount', mountPoint: point, repoUrl: o.repoUrl });
+            }
             // The spawn check mirrors bus(): every way out of this module is a
             // typed rejection, including "cockpit is here but not usable".
             if (!hasCockpit() || typeof cockpit.spawn !== 'function') throw noCockpit('mount');
@@ -835,16 +888,18 @@
     function unmount(repoId, mountRoot) {
         return Promise.resolve().then(() => {
             const unit = mountUnitService(repoId);
+            const point = mountPoint(repoId, mountRoot);
             const d = bus();
             if (!d) throw noCockpit('unmount');
-            // Stopping the unit SIGTERMs restic, which unmounts on its way out.
-            // ResetFailedUnit afterwards so a mount that died badly does not
-            // block the next mount by name.
-            return d.call(MANAGER_PATH, MANAGER_IFACE, 'StopUnit', [unit, 'replace'])
+            // Wrap Cockpit's custom Deferred in Promise.resolve so a throw in
+            // .catch() rejects the Promise cleanly instead of escaping as an
+            // uncaught window.error inside cockpit.js.
+            return Promise.resolve(d.call(MANAGER_PATH, MANAGER_IFACE, 'StopUnit', [unit, 'replace']))
                 .catch((e) => { throw ioError(e, 'unmount'); })
-                .then(() => d.call(MANAGER_PATH, MANAGER_IFACE, 'ResetFailedUnit', [unit])
+                .then(() => Promise.resolve(d.call(MANAGER_PATH, MANAGER_IFACE, 'ResetFailedUnit', [unit]))
                     .catch(() => null))
-                .then(() => ({ unit: unit, mountPoint: mountPoint(repoId, mountRoot) }));
+                .then(() => removeEmptyMountDir(point))
+                .then(() => ({ unit: unit, mountPoint: point }));
         });
     }
 
@@ -856,7 +911,9 @@
             if (!hasCockpit() || typeof cockpit.spawn !== 'function') throw noCockpit('forceUnmount');
             return forceStopUnit(unit)
                 .then(() => forceDetachPath(point))
-                .then((detached) => ({ unit: unit, mountPoint: point, detached: detached }))
+                .then((detached) => removeEmptyMountDir(point).then(() => ({
+                    unit: unit, mountPoint: point, detached: detached
+                })))
                 .catch((e) => { throw ioError(e, 'forceUnmount'); });
         });
     }
@@ -926,6 +983,7 @@
             for (let i = 0; i < targets.length; i++) {
                 const ok = await forceDetachPath(targets[i]);
                 if (ok) unmounted.push(targets[i]);
+                await removeEmptyMountDir(targets[i]);
             }
 
             return { units: units, mountPoints: mountedPaths, unmounted: unmounted };
@@ -939,8 +997,8 @@
             const unit = mountUnitService(repoId);
             const d = bus();
             if (!d) throw noCockpit('isMounted');
-            return d.call(MANAGER_PATH, MANAGER_IFACE, 'LoadUnit', [unit])
-                .then((reply) => d.call(reply && reply[0], PROPS_IFACE, 'GetAll', [UNIT_IFACE]))
+            return Promise.resolve(d.call(MANAGER_PATH, MANAGER_IFACE, 'LoadUnit', [unit]))
+                .then((reply) => Promise.resolve(d.call(reply && reply[0], PROPS_IFACE, 'GetAll', [UNIT_IFACE])))
                 .then((reply) => normalizeMountState(repoId, reply && reply[0], mountRoot))
                 .catch((e) => { throw ioError(e, 'isMounted'); });
         });
@@ -955,9 +1013,9 @@
         snapshotTimestampDir, snapshotPath,
         diffToBadges, badgeForModifier,
         parseLsJson,
-        mountUnitName, mountUnitService, mountPoint, normalizeMountRoot,
+        mountUnitName, mountUnitService, mountPoint, normalizeMountRoot, isMountInsideRepo,
         parseMountUnits, findMountedPaths,
-        readyArgv, waitOptions, waitForMount,
+        readyArgv, waitOptions, waitForMount, readMountFailure,
         formatRelative,
         buildMountArgv, unwrapProps, normalizeMountState,
         // impure

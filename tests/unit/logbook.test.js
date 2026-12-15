@@ -1984,3 +1984,92 @@ test('forceUnmountAll discovers active units and /proc/mounts paths and detaches
         delete globalThis.cockpit;
     }
 });
+
+test('isMountInsideRepo catches local mountpoints inside or equal to the repo directory', () => {
+    assert.equal(L.isMountInsideRepo('/media/roman/DiskQ/Backups/LB/full', '/media/roman/DiskQ/Backups'), true);
+    assert.equal(L.isMountInsideRepo('/media/roman/DiskQ/Backups', '/media/roman/DiskQ/Backups/'), true);
+    assert.equal(L.isMountInsideRepo('/srv/repo/mnt', 'local:/srv/repo'), true);
+    assert.equal(L.isMountInsideRepo('/media/roman/DiskQ/Backups2/full', '/media/roman/DiskQ/Backups'), false);
+    assert.equal(L.isMountInsideRepo('/run/hangar/mnt/full', '/media/roman/DiskQ/Backups'), false);
+    assert.equal(L.isMountInsideRepo('/run/hangar/mnt/full', 'sftp:user@host:/Backups'), false);
+    assert.equal(L.isMountInsideRepo('', '/srv/repo'), false);
+});
+
+test('mount refuses immediately when mountPoint is inside a local repository', async () => {
+    let spawned = false;
+    globalThis.cockpit = { spawn() { spawned = true; return Promise.resolve(''); } };
+    try {
+        await assert.rejects(
+            L.mount({ repoId: 'full', repoUrl: '/media/roman/DiskQ/Backups', mountRoot: '/media/roman/DiskQ/Backups/LB' }),
+            (e) => e.name === 'HangarError' && /inside the repository directory/i.test(e.message)
+        );
+        assert.equal(spawned, false);
+    } finally {
+        delete globalThis.cockpit;
+    }
+});
+
+test('unmount cleans up the empty mountpoint directory after stopping the unit', async () => {
+    const spawns = [];
+    globalThis.cockpit = {
+        spawn(argv) { spawns.push(argv.join(' ')); return Promise.resolve(''); },
+        dbus() {
+            return {
+                call() { return Promise.resolve([null]); }
+            };
+        }
+    };
+    try {
+        const res = await L.unmount('full', '/srv/mnt');
+        assert.equal(res.unit, 'hangar-mount-full.service');
+        assert.equal(res.mountPoint, '/srv/mnt/full');
+        assert.ok(spawns.includes('rmdir /srv/mnt/full'));
+    } finally {
+        delete globalThis.cockpit;
+    }
+});
+
+test('waitForMount aborts early when the mount unit has already failed or exited', async () => {
+    let testCalls = 0;
+    globalThis.cockpit = {
+        spawn() {
+            testCalls += 1;
+            return Promise.reject(new Error('No such file or directory'));
+        },
+        dbus() {
+            return {
+                call(p, iface, method) {
+                    if (method === 'LoadUnit') return Promise.resolve(['/unit']);
+                    return Promise.resolve([{ ActiveState: { t: 's', v: 'failed' } }]);
+                }
+            };
+        }
+    };
+    try {
+        const started = Date.now();
+        const ready = await L.waitForMount('/srv/mnt/full', { repoId: 'full', timeoutMs: 30000, intervalMs: 50 });
+        assert.equal(ready, false);
+        assert.equal(testCalls, 2);
+        assert.ok(Date.now() - started < 2000, 'should abort early instead of waiting 30s');
+    } finally {
+        delete globalThis.cockpit;
+    }
+});
+
+test('readMountFailure extracts the Fatal line from journalctl output', async () => {
+    globalThis.cockpit = {
+        spawn() {
+            return Promise.resolve(
+                'Starting hangar-mount-full.service...\n' +
+                'Fatal: mountpoint /x/full is inside the local repository directory /x\n' +
+                'hangar-mount-full.service: Failed with result exit-code.\n'
+            );
+        }
+    };
+    try {
+        const msg = await L.readMountFailure('full');
+        assert.match(msg, /^Fatal: mountpoint \/x\/full is inside/);
+    } finally {
+        delete globalThis.cockpit;
+    }
+});

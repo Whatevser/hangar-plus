@@ -2338,4 +2338,19 @@ test('Logbook template renders the Mount/Unmount button', () => {
     assert.ok(html.includes('unmountRepository()'));
 });
 
+test('ensureMount refuses immediately when mountRoot sits inside the local repository', async () => {
+    const c = attached();
+    c.applyMountSettings({ mountRoot: '/srv/backup/LB' });
+    let mountCalled = false;
+    await withPatched(Core, {
+        mount: async () => { mountCalled = true; },
+        isMounted: async () => ({ mounted: false })
+    }, async () => {
+        assert.equal(await c.ensureMount({ manual: true }), false);
+        assert.equal(mountCalled, false);
+        assert.match(c.fallbackReason, /inside the repository directory/i);
+    });
+});
+
+
 
