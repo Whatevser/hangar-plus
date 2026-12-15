@@ -1879,3 +1879,108 @@ test('a mount is not failed by an unclearable path', async () => {
         delete globalThis.cockpit;
     }
 });
+
+// ------------------------------------------------ force unmount & mount discovery
+
+test('parseMountUnits extracts only valid hangar mount service names', () => {
+    const out = [
+        'hangar-mount-nas.service   loaded active   running hangar Logbook mount for nas',
+        'hangar-mount-nas.service   loaded active   running duplicate',
+        'hangar-mount-offsite-1.service loaded failed failed hangar Logbook mount',
+        'hangar-backup@nightly.service loaded active running unrelated',
+        'hangar-mount-../bad.service loaded active running hostile',
+        ''
+    ].join('\n');
+    assert.deepEqual(L.parseMountUnits(out), ['hangar-mount-nas.service', 'hangar-mount-offsite-1.service']);
+    assert.deepEqual(L.parseMountUnits(''), []);
+});
+
+test('findMountedPaths returns only hangar repo mountpoints under the given roots', () => {
+    const procMounts = [
+        '/dev/sda1 / ext4 rw,relatime 0 0',
+        'restic /run/hangar/mnt/nas fuse ro,nosuid 0 0',
+        'restic /srv/backup\\040mnt/offsite fuse ro 0 0',
+        'restic /run/hangar/mnt/nas/nested fuse ro 0 0',
+        'restic /run/hangar/mnt/INVALID_UPPER fuse ro 0 0',
+        'tmpfs /run/other/nas tmpfs rw 0 0'
+    ].join('\n');
+    const found = L.findMountedPaths(procMounts, ['/run/hangar/mnt', '/srv/backup mnt', 'bad/relative']);
+    assert.deepEqual(found, ['/run/hangar/mnt/nas', '/srv/backup mnt/offsite']);
+    assert.deepEqual(L.findMountedPaths('', []), []);
+});
+
+test('forceUnmount kills the unit and lazily detaches the FUSE mountpoint', async () => {
+    const spawns = [];
+    globalThis.cockpit = {
+        spawn(argv) {
+            spawns.push(argv.join(' '));
+            if (argv[0] === 'fusermount3') return Promise.reject(new Error('not found'));
+            if (argv[0] === 'fusermount') return Promise.reject(new Error('busy'));
+            return Promise.resolve('');
+        }
+    };
+    try {
+        const res = await L.forceUnmount('nas', '/srv/mnt');
+        assert.equal(res.unit, 'hangar-mount-nas.service');
+        assert.equal(res.mountPoint, '/srv/mnt/nas');
+        assert.equal(res.detached, true);
+        assert.ok(spawns.includes('systemctl kill --signal=SIGKILL hangar-mount-nas.service'));
+        assert.ok(spawns.includes('systemctl stop hangar-mount-nas.service'));
+        assert.ok(spawns.includes('systemctl reset-failed hangar-mount-nas.service'));
+        assert.ok(spawns.includes('fusermount3 -uz /srv/mnt/nas'));
+        assert.ok(spawns.includes('fusermount -uz /srv/mnt/nas'));
+        assert.ok(spawns.includes('umount -fl /srv/mnt/nas'));
+    } finally {
+        delete globalThis.cockpit;
+    }
+});
+
+test('forceUnmount rejects cleanly with no cockpit or invalid repo id', async () => {
+    delete globalThis.cockpit;
+    await assert.rejects(L.forceUnmount('nas'), (e) => e.name === 'HangarError');
+    await assert.rejects(L.forceUnmount('../bad'), (e) => e.name === 'HangarError');
+    await assert.rejects(L.forceUnmountAll(), (e) => e.name === 'HangarError');
+});
+
+test('forceUnmountAll discovers active units and /proc/mounts paths and detaches them', async () => {
+    const spawns = [];
+    globalThis.cockpit = {
+        file(p) {
+            assert.equal(p, '/proc/mounts');
+            return {
+                read: () => Promise.resolve(
+                    'restic /srv/custom/nas fuse ro 0 0\n' +
+                    'restic /run/hangar/mnt/stale fuse ro 0 0\n'
+                )
+            };
+        },
+        spawn(argv) {
+            spawns.push(argv.join(' '));
+            if (argv[0] === 'systemctl' && argv[1] === 'list-units') {
+                return Promise.resolve('hangar-mount-nas.service loaded active running mount\n');
+            }
+            if (argv[0] === 'fusermount3' && argv[2] === '/run/hangar/mnt/nas') {
+                return Promise.reject(new Error('not mounted'));
+            }
+            if ((argv[0] === 'fusermount' || argv[0] === 'umount') && argv[2] === '/run/hangar/mnt/nas') {
+                return Promise.reject(new Error('not mounted'));
+            }
+            return Promise.resolve('');
+        }
+    };
+    try {
+        const res = await L.forceUnmountAll({
+            mountRoot: '/srv/custom',
+            extraRoots: ['/run/hangar/mnt'],
+            repoIds: ['nas', 'bad/id']
+        });
+        assert.deepEqual(res.units, ['hangar-mount-nas.service']);
+        assert.deepEqual(res.mountPoints, ['/srv/custom/nas', '/run/hangar/mnt/stale']);
+        assert.deepEqual(res.unmounted, ['/srv/custom/nas', '/run/hangar/mnt/stale']);
+        assert.ok(spawns.includes('systemctl kill --signal=SIGKILL hangar-mount-nas.service'));
+        assert.ok(spawns.includes('fusermount3 -uz /srv/custom/nas'));
+        assert.ok(spawns.includes('fusermount3 -uz /run/hangar/mnt/stale'));
+    } finally {
+        delete globalThis.cockpit;
+    }
+});

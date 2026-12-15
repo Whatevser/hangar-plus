@@ -20,13 +20,15 @@
     const Config = root.HangarConfig || (req ? req('../core/config.js') : null);
     const Prov = root.HangarProvision || (req ? req('../core/provision.js') : null);
     const Secrets = root.HangarSecrets || (req ? req('../core/secrets.js') : null);
+    const Logbook = root.HangarLogbook || (req ? req('../core/logbook.js') : null);
 
     // ------------------------------------------------------------------ pure
 
     // The settings a user may edit. `version` is in DEFAULT_GLOBAL too, but
     // it is a schema marker owned by core/config.js, not a preference.
     const EDITABLE = ['mountRoot', 'mountIdleTimeoutSec', 'notifyOnFailure',
-        'repoSizeMaxAgeHours', 'allowLocalAccess'];
+        'repoSizeMaxAgeHours', 'allowLocalAccess', 'preventAutoMount',
+        'logbookRequireMount'];
 
     // Bounds for the idle timeout, with reasons, because "absurd" has to mean
     // something specific to be testable:
@@ -173,7 +175,11 @@
             notifyOnFailure: notifyProblems(f.notifyOnFailure),
             repoSizeMaxAgeHours: sizeAgeProblems(f.repoSizeMaxAgeHours),
             allowLocalAccess: f.allowLocalAccess === undefined || typeof f.allowLocalAccess === 'boolean'
-                ? [] : ['Allow local access must be true or false.']
+                ? [] : ['Allow local access must be true or false.'],
+            preventAutoMount: f.preventAutoMount === undefined || typeof f.preventAutoMount === 'boolean'
+                ? [] : ['Prevent automatic mounting must be true or false.'],
+            logbookRequireMount: f.logbookRequireMount === undefined || typeof f.logbookRequireMount === 'boolean'
+                ? [] : ['Only load Logbook contents when mounted must be true or false.']
         };
     }
 
@@ -196,7 +202,9 @@
             mountIdleTimeoutSec: merged.mountIdleTimeoutSec,
             notifyOnFailure: !!merged.notifyOnFailure,
             repoSizeMaxAgeHours: merged.repoSizeMaxAgeHours,
-            allowLocalAccess: merged.allowLocalAccess === true
+            allowLocalAccess: merged.allowLocalAccess === true,
+            preventAutoMount: merged.preventAutoMount === true,
+            logbookRequireMount: merged.logbookRequireMount === true
         };
     }
 
@@ -211,7 +219,9 @@
             mountIdleTimeoutSec: n === null ? null : n,
             notifyOnFailure: !!f.notifyOnFailure,
             repoSizeMaxAgeHours: h === null ? null : h,
-            allowLocalAccess: f.allowLocalAccess === true
+            allowLocalAccess: f.allowLocalAccess === true,
+            preventAutoMount: f.preventAutoMount === true,
+            logbookRequireMount: f.logbookRequireMount === true
         };
     }
 
@@ -223,7 +233,9 @@
     // string. Anything unparseable compares as raw text, so a half-typed number
     // still reads as dirty instead of collapsing to "unchanged".
     function sameValue(name, a, b) {
-        if (name === 'notifyOnFailure') return !!a === !!b;
+        if (name === 'notifyOnFailure' || name === 'allowLocalAccess' ||
+            name === 'preventAutoMount' || name === 'logbookRequireMount')
+            return !!a === !!b;
         if (name === 'mountIdleTimeoutSec' || name === 'repoSizeMaxAgeHours') {
             const x = toNumber(a);
             const y = toNumber(b);
@@ -505,6 +517,7 @@
             errors: d.errors || Errors,
             config: d.config || Config,
             provision: d.provision || Prov,
+            logbook: d.logbook || Logbook,
             // Injected in tests; in the browser this reads /etc/hangar/installed-version.
             readVersion: d.readVersion || readInstalledVersion,
             now: d.now || function () { return new Date().toISOString(); },
@@ -537,6 +550,7 @@
             loading: true,
             saving: false,
             remountBusy: false,
+            unmountBusy: false,
             remountMessage: '',
             remountError: '',
             saved: null,            // last known on-disk settings
@@ -548,6 +562,9 @@
             diag: null,             // gathered diagnostics
             diagLoading: false,
             copyState: '',          // '' | 'copied' | 'failed'
+            debugOpen: false,
+            debugErrors: [],
+            debugCopyState: '',     // '' | 'copied' | 'failed'
             updateState: { installed: '', latest: '', available: false, automatic: false },
             updateBusy: false,
             updateError: '',
@@ -561,6 +578,12 @@
             statusClass: statusClass,
 
             async init() {
+                this.refreshDebugErrors();
+                if (typeof root.addEventListener === 'function') {
+                    root.addEventListener('hangar:console-error', () => {
+                        this.refreshDebugErrors();
+                    });
+                }
                 await this.load();
                 await this.loadDiagnostics();
                 await this.loadUpdateState();
@@ -685,10 +708,109 @@
                     this.remountMessage = outcome.message || 'Snapshot mount refreshed.';
                     return true;
                 } catch (e) {
+                    if (D.errors && typeof D.errors.logPluginError === 'function')
+                        D.errors.logPluginError('settings:remount', e);
                     this.remountError = errorText(e);
                     return false;
                 } finally {
                     this.remountBusy = false;
+                }
+            },
+
+            async forceUnmountSnapshots() {
+                if (this.unmountBusy || this.remountBusy) return false;
+                this.unmountBusy = true;
+                this.remountMessage = '';
+                this.remountError = '';
+                try {
+                    if (!D.logbook || typeof D.logbook.forceUnmountAll !== 'function')
+                        throw new Error('The snapshot unmount controller is unavailable.');
+                    const extraRoots = [];
+                    if (this.saved && this.saved.mountRoot) extraRoots.push(this.saved.mountRoot);
+                    let repoIds = [];
+                    if (D.config && typeof D.config.listRepos === 'function') {
+                        try { repoIds = await D.config.listRepos(); } catch (_e) { repoIds = []; }
+                    }
+                    const result = await D.logbook.forceUnmountAll({
+                        mountRoot: this.form && this.form.mountRoot ? this.form.mountRoot : undefined,
+                        extraRoots: extraRoots,
+                        repoIds: repoIds
+                    });
+                    if (root.dispatchEvent && typeof root.CustomEvent === 'function')
+                        root.dispatchEvent(new root.CustomEvent('hangar:force-unmounted', { detail: result }));
+                    const unmountedCount = result && Array.isArray(result.unmounted) ? result.unmounted.length : 0;
+                    const unitCount = result && Array.isArray(result.units) ? result.units.length : 0;
+                    if (unmountedCount > 0) {
+                        this.remountMessage = 'Force-unmounted ' + unmountedCount + ' snapshot mount' +
+                            (unmountedCount === 1 ? '' : 's') + '.';
+                    } else if (unitCount > 0) {
+                        this.remountMessage = 'Stopped ' + unitCount + ' snapshot mount unit' +
+                            (unitCount === 1 ? '' : 's') + '.';
+                    } else {
+                        this.remountMessage = 'No active snapshot mounts were found.';
+                    }
+                    return true;
+                } catch (e) {
+                    if (D.errors && typeof D.errors.logPluginError === 'function')
+                        D.errors.logPluginError('settings:force-unmount', e);
+                    this.remountError = errorText(e);
+                    return false;
+                } finally {
+                    this.unmountBusy = false;
+                }
+            },
+
+            // --- debug console errors ------------------------------------
+
+            refreshDebugErrors() {
+                if (D.errors && typeof D.errors.getConsoleErrors === 'function') {
+                    this.debugErrors = D.errors.getConsoleErrors();
+                } else {
+                    this.debugErrors = [];
+                }
+                return this.debugErrors;
+            },
+
+            toggleDebug() {
+                this.debugOpen = !this.debugOpen;
+                this.debugCopyState = '';
+                if (this.debugOpen) this.refreshDebugErrors();
+                return this.debugOpen;
+            },
+
+            debugButtonLabel() {
+                if (this.debugOpen) return 'Hide debug';
+                const n = Array.isArray(this.debugErrors) ? this.debugErrors.length : 0;
+                return n > 0 ? 'Debug (' + n + ')' : 'Debug';
+            },
+
+            debugReport() {
+                if (D.errors && typeof D.errors.formatConsoleErrors === 'function')
+                    return D.errors.formatConsoleErrors(this.debugErrors);
+                return 'No console errors captured in this session.';
+            },
+
+            clearDebugErrors() {
+                this.debugCopyState = '';
+                if (D.errors && typeof D.errors.clearConsoleErrors === 'function')
+                    D.errors.clearConsoleErrors();
+                this.debugErrors = [];
+            },
+
+            async copyDebugErrors() {
+                const clip = D.clipboard ||
+                    (typeof navigator !== 'undefined' && navigator && navigator.clipboard) || null;
+                if (!clip || typeof clip.writeText !== 'function') {
+                    this.debugCopyState = 'failed';
+                    return false;
+                }
+                try {
+                    await clip.writeText(this.debugReport());
+                    this.debugCopyState = 'copied';
+                    return true;
+                } catch (e) {
+                    this.debugCopyState = 'failed';
+                    return false;
                 }
             },
 
@@ -894,10 +1016,15 @@
         '               :aria-invalid="hasProblem(\'mountRoot\') ? \'true\' : \'false\'"',
         '               aria-describedby="hangar-mount-root-help">',
         '        <button type="button" class="btn btn-outline-secondary text-nowrap"',
-        '                :disabled="remountBusy || saving || loading || problems().length > 0"',
+        '                :disabled="remountBusy || unmountBusy || saving || loading || problems().length > 0"',
         '                @click="remountSnapshots()"',
         '                title="Save changed settings, then restart the current snapshot mount"',
         '                x-text="remountBusy ? \'Remounting…\' : \'Remount\'"></button>',
+        '        <button type="button" class="btn btn-outline-danger text-nowrap"',
+        '                :disabled="unmountBusy || remountBusy"',
+        '                @click="forceUnmountSnapshots()"',
+        '                title="Force-kill hangar mount units and lazily detach any active or stale FUSE mounts"',
+        '                x-text="unmountBusy ? \'Unmounting…\' : \'Force unmount\'"></button>',
         '      </div>',
         '      <div class="small text-success mt-1" role="status" x-show="remountMessage" x-text="remountMessage"></div>',
         '      <div class="small text-danger mt-1" role="alert" x-show="remountError" x-text="remountError"></div>',
@@ -955,6 +1082,34 @@
         '    </div>',
 
         '    <div class="form-check mb-3">',
+        '      <input class="form-check-input" id="hangar-prevent-auto-mount" type="checkbox"',
+        '             x-model="form.preventAutoMount" @change="touched()"',
+        '             aria-describedby="hangar-prevent-auto-mount-help">',
+        '      <label class="form-check-label" for="hangar-prevent-auto-mount">Prevent automatic mounting</label>',
+        '      <div class="form-text" id="hangar-prevent-auto-mount-help">',
+        '        Do not mount repositories automatically when opening Hangar or switching to the Logbook.',
+        '        Use the Mount button in the Logbook when you want to mount a repository.',
+        '      </div>',
+        '      <template x-for="p in problemsFor(\'preventAutoMount\')" :key="p">',
+        '        <div class="invalid-feedback d-block" x-text="p"></div>',
+        '      </template>',
+        '    </div>',
+
+        '    <div class="form-check mb-3">',
+        '      <input class="form-check-input" id="hangar-logbook-require-mount" type="checkbox"',
+        '             x-model="form.logbookRequireMount" @change="touched()"',
+        '             aria-describedby="hangar-logbook-require-mount-help">',
+        '      <label class="form-check-label" for="hangar-logbook-require-mount">Only load Logbook contents when mounted</label>',
+        '      <div class="form-text" id="hangar-logbook-require-mount-help">',
+        '        Do not read snapshots, sizes, diffs, or file lists in the Logbook until the repository',
+        '        is mounted. Prevents slow background reads and unmounted fallback.',
+        '      </div>',
+        '      <template x-for="p in problemsFor(\'logbookRequireMount\')" :key="p">',
+        '        <div class="invalid-feedback d-block" x-text="p"></div>',
+        '      </template>',
+        '    </div>',
+
+        '    <div class="form-check mb-3">',
         '      <input class="form-check-input" id="hangar-notify" type="checkbox"',
         '             x-model="form.notifyOnFailure" @change="touched()"',
         '             aria-describedby="hangar-notify-help">',
@@ -1009,9 +1164,38 @@
         '      <span x-show="diagLoading" class="text-secondary small">Checking…</span>',
         '      <span class="flex-grow-1"></span>',
         '      <button type="button" class="btn btn-sm btn-outline-secondary"',
+        '              @click="toggleDebug()"',
+        '              :aria-expanded="debugOpen ? \'true\' : \'false\'"',
+        '              aria-controls="hangar-debug-panel"',
+        '              x-text="debugButtonLabel()"></button>',
+        '      <button type="button" class="btn btn-sm btn-outline-secondary"',
         '              @click="loadDiagnostics()" :disabled="diagLoading">Re-check</button>',
         '      <button type="button" class="btn btn-sm btn-outline-secondary"',
         '              @click="copyReport()">Copy for a bug report</button>',
+        '    </div>',
+
+        '    <div x-show="debugOpen" id="hangar-debug-panel" class="border rounded p-3 mb-3">',
+        '      <div class="d-flex align-items-center gap-2 mb-2 flex-wrap">',
+        '        <strong class="small" id="hangar-debug-log-label">Console errors</strong>',
+        '        <span class="badge" :class="debugErrors.length > 0 ? \'text-bg-danger\' : \'text-bg-secondary\'"',
+        '              x-text="debugErrors.length"></span>',
+        '        <span class="flex-grow-1"></span>',
+        '        <button type="button" class="btn btn-sm btn-outline-secondary"',
+        '                @click="refreshDebugErrors()">Refresh</button>',
+        '        <button type="button" class="btn btn-sm btn-outline-secondary"',
+        '                :disabled="debugErrors.length === 0"',
+        '                @click="copyDebugErrors()">Copy errors</button>',
+        '        <button type="button" class="btn btn-sm btn-outline-secondary"',
+        '                :disabled="debugErrors.length === 0"',
+        '                @click="clearDebugErrors()">Clear</button>',
+        '      </div>',
+        '      <div x-show="debugCopyState === \'copied\'" class="text-success small mb-2" role="status">',
+        '        Copied console errors to the clipboard.</div>',
+        '      <div x-show="debugCopyState === \'failed\'" class="text-warning-emphasis small mb-2" role="status">',
+        '        This browser would not let hangar use the clipboard — select the errors below and copy them.</div>',
+        '      <pre class="hangar-rawlog mb-0" id="hangar-debug-log" tabindex="0"',
+        '           role="region" aria-labelledby="hangar-debug-log-label"',
+        '           x-text="debugReport()"></pre>',
         '    </div>',
 
         '    <div x-show="copyState === \'copied\'" class="text-success small mb-2" role="status">',

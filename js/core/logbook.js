@@ -588,12 +588,12 @@
     // 'activating' is deliberately not mounted: restic has been exec'd but the
     // FUSE tree may not be readable yet, and listing it too early looks to the
     // user like an empty backup.
-    function normalizeMountState(repoId, props) {
+    function normalizeMountState(repoId, props, mountRoot) {
         const p = unwrapProps(props);
         const activeState = p.ActiveState || 'inactive';
         return {
             unit: mountUnitService(repoId),
-            mountPoint: mountPoint(repoId),
+            mountPoint: mountPoint(repoId, mountRoot),
             loadState: p.LoadState || 'not-found',
             activeState: activeState,
             subState: p.SubState || 'dead',
@@ -601,6 +601,63 @@
             mounted: activeState === 'active',
             failed: activeState === 'failed'
         };
+    }
+
+    const MOUNT_UNIT_RE = /^hangar-mount-([a-z0-9][a-z0-9-]{0,62})\.service$/;
+
+    // Pure: extract hangar mount unit service names from `systemctl list-units` output.
+    function parseMountUnits(text) {
+        const seen = Object.create(null);
+        const out = [];
+        str(text).split(/\r?\n/).forEach((line) => {
+            const first = line.trim().split(/\s+/)[0];
+            if (!first || !MOUNT_UNIT_RE.test(first) || seen[first]) return;
+            seen[first] = true;
+            out.push(first);
+        });
+        return out;
+    }
+
+    function unescapeProcMountField(field) {
+        return str(field).replace(/\\040/g, ' ').replace(/\\011/g, '\t').replace(/\\134/g, '\\');
+    }
+
+    // Pure: find mounted paths in /proc/mounts that sit directly beneath one of
+    // hangar's configured mount roots (<root>/<valid-repo-id>). Validating the
+    // child segment ensures force-unmount can never touch an unrelated mount.
+    function findMountedPaths(procMountsText, mountRoots) {
+        const rawRoots = Array.isArray(mountRoots) ? mountRoots : [mountRoots];
+        const roots = [];
+        rawRoots.forEach((r) => {
+            try {
+                const norm = normalizeMountRoot(r);
+                if (roots.indexOf(norm) < 0) roots.push(norm);
+            } catch (_e) { /* skip invalid candidate root */ }
+        });
+        if (!roots.length) roots.push(MOUNT_ROOT);
+
+        const seen = Object.create(null);
+        const out = [];
+        str(procMountsText).split(/\r?\n/).forEach((line) => {
+            if (!line.trim()) return;
+            const field = line.split(' ')[1];
+            if (!field) return;
+            const target = unescapeProcMountField(field);
+            if (seen[target]) return;
+            for (let i = 0; i < roots.length; i++) {
+                const prefix = roots[i] + '/';
+                if (!target.startsWith(prefix)) continue;
+                const child = target.slice(prefix.length);
+                if (child.indexOf('/') >= 0) continue;
+                try {
+                    Secrets.validateRepoId(child);
+                    seen[target] = true;
+                    out.push(target);
+                    break;
+                } catch (_e) { /* not a hangar repo mount */ }
+            }
+        });
+        return out;
     }
 
     // ---- thin I/O layer (guarded; degrades to a typed rejection under node) --
@@ -706,11 +763,10 @@
                     const target = str(point);
                     const listed = str(text).split('\n').some((line) => {
                         // "<source> <mountpoint> <type> <options> 0 0", and the
-                        // kernel escapes spaces as \040 — our paths have none,
-                        // but split on whitespace rather than searching, so a
-                        // path that merely CONTAINS this one cannot match.
+                        // kernel escapes spaces as \040 — split on whitespace
+                        // rather than substring matching, then unescape.
                         const field = line.split(' ')[1];
-                        return field === target;
+                        return field ? unescapeProcMountField(field) === target : false;
                     });
                     if (!listed) return false;
                     const run = (argv) => cockpit.spawn(argv,
@@ -724,6 +780,29 @@
                 })
                 .catch(() => false);
         });
+    }
+
+    function spawnQuiet(argv) {
+        return cockpit.spawn(argv, { superuser: 'require', err: 'message' });
+    }
+
+    // Lazily and forcefully detach a FUSE mountpoint even when busy or ENOTCONN.
+    function forceDetachPath(target) {
+        const safe = requireSafe(str(target), 'mount point');
+        return spawnQuiet(['fusermount3', '-uz', safe])
+            .then(() => true)
+            .catch(() => spawnQuiet(['fusermount', '-uz', safe]).then(() => true))
+            .catch(() => spawnQuiet(['umount', '-fl', safe]).then(() => true))
+            .catch(() => false);
+    }
+
+    // Force-kill and reset a transient hangar mount unit so a wedged restic
+    // process cannot hold the repository lock or block a subsequent mount.
+    function forceStopUnit(unit) {
+        return spawnQuiet(['systemctl', 'kill', '--signal=SIGKILL', unit])
+            .catch(() => null)
+            .then(() => spawnQuiet(['systemctl', 'stop', unit]).catch(() => null))
+            .then(() => spawnQuiet(['systemctl', 'reset-failed', unit]).catch(() => null));
     }
 
     function mount(opts) {
@@ -753,7 +832,7 @@
         });
     }
 
-    function unmount(repoId) {
+    function unmount(repoId, mountRoot) {
         return Promise.resolve().then(() => {
             const unit = mountUnitService(repoId);
             const d = bus();
@@ -765,20 +844,104 @@
                 .catch((e) => { throw ioError(e, 'unmount'); })
                 .then(() => d.call(MANAGER_PATH, MANAGER_IFACE, 'ResetFailedUnit', [unit])
                     .catch(() => null))
-                .then(() => ({ unit: unit, mountPoint: mountPoint(repoId) }));
+                .then(() => ({ unit: unit, mountPoint: mountPoint(repoId, mountRoot) }));
         });
+    }
+
+    function forceUnmount(repoId, mountRoot) {
+        return Promise.resolve().then(() => {
+            const id = Secrets.validateRepoId(repoIdOf(repoId));
+            const unit = mountUnitService(id);
+            const point = mountPoint(id, mountRoot);
+            if (!hasCockpit() || typeof cockpit.spawn !== 'function') throw noCockpit('forceUnmount');
+            return forceStopUnit(unit)
+                .then(() => forceDetachPath(point))
+                .then((detached) => ({ unit: unit, mountPoint: point, detached: detached }))
+                .catch((e) => { throw ioError(e, 'forceUnmount'); });
+        });
+    }
+
+    function forceUnmountAll(opts) {
+        return Promise.resolve().then(async () => {
+            if (!hasCockpit() || typeof cockpit.spawn !== 'function') throw noCockpit('forceUnmountAll');
+            const o = opts || {};
+            const roots = [];
+            const addRoot = (r) => {
+                try {
+                    const norm = normalizeMountRoot(r);
+                    if (roots.indexOf(norm) < 0) roots.push(norm);
+                } catch (_e) { /* ignore invalid candidate */ }
+            };
+            addRoot(o.mountRoot);
+            addRoot(MOUNT_ROOT);
+            if (Array.isArray(o.extraRoots)) o.extraRoots.forEach(addRoot);
+
+            let units = [];
+            try {
+                const listed = await spawnQuiet([
+                    'systemctl', 'list-units', '--all', '--no-legend', '--plain',
+                    '--type=service', MOUNT_UNIT_PREFIX + '*.service'
+                ]);
+                units = parseMountUnits(listed);
+            } catch (_e) {
+                units = [];
+            }
+
+            if (Array.isArray(o.repoIds)) {
+                o.repoIds.forEach((id) => {
+                    try {
+                        const u = mountUnitService(id);
+                        if (units.indexOf(u) < 0) units.push(u);
+                    } catch (_e) { /* ignore invalid id */ }
+                });
+            }
+
+            let mountedPaths = [];
+            if (typeof cockpit.file === 'function') {
+                try {
+                    const procMounts = await cockpit.file('/proc/mounts').read();
+                    mountedPaths = findMountedPaths(procMounts, roots);
+                } catch (_e) {
+                    mountedPaths = [];
+                }
+            }
+
+            // Include candidate paths derived from discovered units so a mount
+            // still gets detached even when /proc/mounts could not be read.
+            const targets = mountedPaths.slice();
+            units.forEach((u) => {
+                const m = MOUNT_UNIT_RE.exec(u);
+                if (!m) return;
+                roots.forEach((r) => {
+                    const p = r + '/' + m[1];
+                    if (targets.indexOf(p) < 0) targets.push(p);
+                });
+            });
+
+            for (let i = 0; i < units.length; i++) {
+                await forceStopUnit(units[i]);
+            }
+
+            const unmounted = [];
+            for (let i = 0; i < targets.length; i++) {
+                const ok = await forceDetachPath(targets[i]);
+                if (ok) unmounted.push(targets[i]);
+            }
+
+            return { units: units, mountPoints: mountedPaths, unmounted: unmounted };
+        }).catch((e) => { throw ioError(e, 'forceUnmountAll'); });
     }
 
     // systemd is the only source of truth here: the mount survives page reloads,
     // so nothing in the page can remember whether it made one.
-    function isMounted(repoId) {
+    function isMounted(repoId, mountRoot) {
         return Promise.resolve().then(() => {
             const unit = mountUnitService(repoId);
             const d = bus();
             if (!d) throw noCockpit('isMounted');
             return d.call(MANAGER_PATH, MANAGER_IFACE, 'LoadUnit', [unit])
                 .then((reply) => d.call(reply && reply[0], PROPS_IFACE, 'GetAll', [UNIT_IFACE]))
-                .then((reply) => normalizeMountState(repoId, reply && reply[0]))
+                .then((reply) => normalizeMountState(repoId, reply && reply[0], mountRoot))
                 .catch((e) => { throw ioError(e, 'isMounted'); });
         });
     }
@@ -793,11 +956,12 @@
         diffToBadges, badgeForModifier,
         parseLsJson,
         mountUnitName, mountUnitService, mountPoint, normalizeMountRoot,
+        parseMountUnits, findMountedPaths,
         readyArgv, waitOptions, waitForMount,
         formatRelative,
         buildMountArgv, unwrapProps, normalizeMountState,
         // impure
-        mount, unmount, isMounted
+        mount, unmount, forceUnmount, forceUnmountAll, isMounted
     };
     root.HangarLogbook = HangarLogbook;
     if (typeof module !== 'undefined' && module.exports) module.exports = HangarLogbook;

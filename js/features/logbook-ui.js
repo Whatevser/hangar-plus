@@ -524,6 +524,17 @@
                 tab: 'repos'
             };
         }
+        if (s.requireMount && s.reader !== 'mount') {
+            return {
+                reason: 'not-mounted',
+                title: 'Repository is not mounted',
+                text: 'Logbook loading is paused until this repository is mounted. ' +
+                    'Press Mount to connect to the backup and browse snapshots.',
+                actionLabel: 'Mount repository',
+                action: 'mount',
+                tab: ''
+            };
+        }
         if (!snapshots.length) {
             return {
                 reason: 'no-snapshots',
@@ -710,7 +721,11 @@
             // step to send them to. Null once there are snapshots.
             guidance() {
                 return emptyGuidance({
-                    repos: this.repos, snapshots: this.snapshots, busy: this.busy
+                    repos: this.repos,
+                    snapshots: this.snapshots,
+                    busy: this.busy,
+                    requireMount: this.logbookRequireMount,
+                    reader: this.reader
                 });
             },
 
@@ -744,6 +759,9 @@
             fallbackReason: '',
             mountPoint: '',
             allowLocalAccess: false,
+            preventAutoMount: false,
+            logbookRequireMount: false,
+            mountActionBusy: false,
             _unmounting: null,
 
             // status
@@ -801,6 +819,13 @@
                         request.claimed = true;
                         this.remountSnapshots().then(request.resolve, request.reject);
                     });
+                    root.addEventListener('hangar:force-unmounted', () => {
+                        this.clearIdle();
+                        this.reader = 'none';
+                        this.mountPoint = '';
+                        this.fallbackReason = '';
+                        if (this.logbookRequireMount) this.clearLoadedContent();
+                    });
                     root.addEventListener('pagehide', () => {
                         this.releaseMount();
                         this.stopVhdMonitor();
@@ -825,9 +850,49 @@
                     // "Nothing has been backed up yet" about a repository that had
                     // just been filled with 475,000 files.
                     this.refreshOnShow();
-                } else {
+                } else if (!this.preventAutoMount && Number(this.idleSec) !== 0) {
                     this.releaseMount();
                 }
+            },
+
+            clearLoadedContent() {
+                this.snapshots = [];
+                this.bands = [];
+                this.moment = null;
+                this.entries = [];
+                this.badges = {};
+                this.rows = [];
+                this.crumbs = [{ label: 'Snapshot root', path: '/' }];
+                this.selected = [];
+                this.cwd = '/';
+                this.momentStats = null;
+                this.momentStatsFor = '';
+                this.momentStatsBusy = false;
+                this._lsNodes = null;
+            },
+
+            // Read-only systemd probe: discovers an existing mount without ever
+            // starting a new one.
+            async syncMountState() {
+                if (!this.repoId || !this.repo) return false;
+                try {
+                    const state = await L.isMounted(this.repoId, this.mountRoot());
+                    if (state && state.mounted) {
+                        const point = L.mountPoint(this.repoId, this.mountRoot());
+                        const ready = await L.waitForMount(point, { timeoutMs: 2000, intervalMs: 200 });
+                        if (ready) {
+                            this.mountPoint = point;
+                            this.reader = 'mount';
+                            this.fallbackReason = '';
+                            return true;
+                        }
+                    }
+                } catch (_e) { /* systemd unavailable or unit missing */ }
+                if (this.reader === 'mount') {
+                    this.reader = 'none';
+                    this.mountPoint = '';
+                }
+                return false;
             },
 
             // Cheap on purpose: `restic snapshots` and nothing else unless the set
@@ -836,6 +901,15 @@
             // glanced at another tab.
             async refreshOnShow() {
                 if (!this.repoId || this.busy) return false;
+                if (this.logbookRequireMount && this.reader !== 'mount') {
+                    const mounted = await this.syncMountState();
+                    if (!mounted) {
+                        if (!this.preventAutoMount && this.visible) {
+                            return this.mountRepository();
+                        }
+                        return false;
+                    }
+                }
                 let fresh;
                 try {
                     fresh = R.parseSnapshots(await resticText('snapshots', this.resticOpts()));
@@ -897,13 +971,27 @@
             },
 
             applyMountSettings(settings) {
-                const mountRoot = settings.mountRoot || '';
-                const allowLocalAccess = settings.allowLocalAccess === true;
+                const s = settings && typeof settings === 'object' ? settings : {};
+                const mountRoot = s.mountRoot || '';
+                const allowLocalAccess = s.allowLocalAccess === true;
+                const preventAutoMount = s.preventAutoMount === true;
+                const logbookRequireMount = s.logbookRequireMount === true;
                 if (this.mountRootSetting !== mountRoot || this.allowLocalAccess !== allowLocalAccess)
                     this.releaseMount();
-                this.idleSec = Number(settings.mountIdleTimeoutSec) || this.idleSec;
+                if (s.mountIdleTimeoutSec !== undefined && s.mountIdleTimeoutSec !== null) {
+                    const sec = Number(s.mountIdleTimeoutSec);
+                    if (Number.isFinite(sec) && sec >= 0) this.idleSec = sec;
+                }
                 this.mountRootSetting = mountRoot;
                 this.allowLocalAccess = allowLocalAccess;
+                this.preventAutoMount = preventAutoMount;
+                this.logbookRequireMount = logbookRequireMount;
+                if (Number(this.idleSec) === 0) this.clearIdle();
+                if (logbookRequireMount && this.reader !== 'mount') {
+                    this.reader = 'none';
+                    this.fallbackReason = '';
+                    this.clearLoadedContent();
+                }
             },
 
             mountRoot() { return this.mountRootSetting || ''; },
@@ -916,13 +1004,16 @@
 
             touchIdle() {
                 this.clearIdle();
+                if (Number(this.idleSec) === 0) return;
                 if (!root.setTimeout) return;
                 this._idle = root.setTimeout(() => {
                     this._idle = null;
                     this.releaseMount();
+                    if (this.logbookRequireMount) this.clearLoadedContent();
                     this.noticeKind = 'info';
                     this.notice = 'The repository was unmounted after being idle.';
                 }, this.idleMs());
+                if (this._idle && typeof this._idle.unref === 'function') this._idle.unref();
             },
 
             clearIdle() {
@@ -935,7 +1026,7 @@
                 if (this.reader !== 'mount' || !this.repoId) return;
                 this.reader = 'none';
                 this.mountPoint = '';
-                const pending = L.unmount(this.repoId).catch(() => null);
+                const pending = L.unmount(this.repoId, this.mountRoot()).catch(() => null);
                 this._unmounting = pending;
                 return pending;
             },
@@ -948,18 +1039,74 @@
                 if (!this.repoId || !this.repo)
                     return { mounted: false, message: 'No repository selected; settings apply on the next mount.' };
                 await this._unmounting;
-                const current = await L.isMounted(this.repoId);
+                const current = await L.isMounted(this.repoId, this.mountRoot());
                 if (current.mounted || ['activating', 'deactivating', 'failed'].includes(current.activeState))
-                    await L.unmount(this.repoId);
+                    await L.unmount(this.repoId, this.mountRoot());
                 this.reader = 'none';
                 this.mountPoint = '';
                 this.fallbackReason = '';
-                if (this.moment) await this.loadTree();
-                else await this.ensureMount();
+                if (this.moment) {
+                    await this.loadTree({ manual: true });
+                } else {
+                    await this.ensureMount({ manual: true });
+                    if (this.reader === 'mount' && (this.logbookRequireMount || !this.snapshots.length))
+                        await this.loadSnapshots();
+                }
                 if (this.reader !== 'mount')
                     throw fail('Remount failed: ' + (this.fallbackReason || 'snapshot mount was not ready.'));
                 this.touchIdle();
                 return { mounted: true, message: 'Remounted at ' + this.mountPoint };
+            },
+
+            async mountRepository() {
+                if (!this.repoId || !this.repo || this.busy || this.mountActionBusy) return false;
+                this.mountActionBusy = true;
+                this.beginBusy('Mounting the repository…');
+                this.clearStatus();
+                this.fallbackReason = '';
+                try {
+                    if (this.reader === 'ls') this.reader = 'none';
+                    const mounted = await this.ensureMount({ manual: true });
+                    if (!mounted) {
+                        this.handleError(fail(this.fallbackReason || 'The repository could not be mounted.'));
+                        return false;
+                    }
+                    this.touchIdle();
+                    this.noticeKind = 'success';
+                    this.notice = 'Mounted at ' + this.mountPoint + '.';
+                    if (!this.snapshots.length) {
+                        await this.loadSnapshots();
+                    } else if (this.moment) {
+                        await this.loadTree();
+                    }
+                    return true;
+                } catch (e) {
+                    this.handleError(e);
+                    return false;
+                } finally {
+                    this.mountActionBusy = false;
+                    this.endBusy();
+                }
+            },
+
+            async unmountRepository() {
+                if (!this.repoId || this.busy || this.mountActionBusy) return false;
+                this.mountActionBusy = true;
+                this.beginBusy('Unmounting the repository…');
+                this.clearStatus();
+                try {
+                    await Promise.resolve(this.releaseMount());
+                    if (this.logbookRequireMount) this.clearLoadedContent();
+                    this.noticeKind = 'info';
+                    this.notice = 'The repository was unmounted.';
+                    return true;
+                } catch (e) {
+                    this.handleError(e);
+                    return false;
+                } finally {
+                    this.mountActionBusy = false;
+                    this.endBusy();
+                }
             },
 
             // --- status plumbing ----------------------------------------------
@@ -969,6 +1116,8 @@
             // not read are pulled out of the typed error and listed instead of the
             // whole thing being coloured as a failure (design §8).
             handleError(e) {
+                if (E && typeof E.logPluginError === 'function' && e)
+                    E.logPluginError('logbook', e);
                 const view = errorView(e);
                 this.error = view;
                 if (view && !view.fatal) {
@@ -1081,12 +1230,16 @@
                 this.clearStatus();
                 this.repoId = id;
                 this.repo = this.repos.filter((r) => r.id === id)[0] || null;
-                this.snapshots = [];
-                this.bands = [];
-                this.moment = null;
-                this.rows = [];
-                this.selected = [];
-                this.cwd = '/';
+                this.reader = 'none';
+                this.mountPoint = '';
+                this.fallbackReason = '';
+                this.clearLoadedContent();
+                if (this.logbookRequireMount) {
+                    const mounted = await this.syncMountState();
+                    if (mounted) await this.loadSnapshots();
+                    else if (!this.preventAutoMount && this.visible) await this.mountRepository();
+                    return;
+                }
                 await this.loadSnapshots();
             },
 
@@ -1103,6 +1256,7 @@
 
             async loadSnapshots() {
                 if (!this.repo) return;
+                if (this.logbookRequireMount && this.reader !== 'mount') return;
                 this.beginBusy('Reading snapshots…');
                 this.error = null;
                 try {
@@ -1148,6 +1302,7 @@
 
             async loadBadges() {
                 this.badges = {};
+                if (this.logbookRequireMount && this.reader !== 'mount') return;
                 const prev = this.previousMoment();
                 if (!prev || !this.moment || !this.moment.id) return;
                 try {
@@ -1172,7 +1327,9 @@
             async loadMomentStats() {
                 const m = this.moment;
                 const id = m && str(m.id);
-                if (!id || !this.repo) { this.momentStats = null; this.momentStatsFor = ''; return false; }
+                if (!id || !this.repo || (this.logbookRequireMount && this.reader !== 'mount')) {
+                    this.momentStats = null; this.momentStatsFor = ''; return false;
+                }
                 if (this.momentStatsFor === id && this.momentStats) return true;
 
                 this.momentStats = null;
@@ -1211,8 +1368,9 @@
 
             // --- the file tree ------------------------------------------------
 
-            async ensureMount() {
-                if (this.reader === 'ls') return false;      // already fell back
+            async ensureMount(opts) {
+                const manual = !!(opts && opts.manual);
+                if (this.reader === 'ls' && !manual) return false;      // already fell back
                 if (!this.repo) return false;
 
                 // A transient mount unit carries no environment file, so a backend
@@ -1220,15 +1378,33 @@
                 // back up front beats an empty tree the user cannot explain.
                 const env = Repos.envFor(this.repo);
                 if (env && Object.keys(env).length) {
-                    this.fallback('this repository needs backend credentials that cannot be ' +
-                        'handed to a mount unit safely');
+                    const reason = 'this repository needs backend credentials that cannot be ' +
+                        'handed to a mount unit safely';
+                    if (this.logbookRequireMount) {
+                        this.reader = 'none';
+                        this.mountPoint = '';
+                        this.fallbackReason = reason;
+                    } else {
+                        this.fallback(reason);
+                    }
                     return false;
                 }
 
                 try {
                     await this._unmounting;
-                    const state = await L.isMounted(this.repoId);
+                    const state = await L.isMounted(this.repoId, this.mountRoot());
                     if (!state.mounted) {
+                        if (this.preventAutoMount && !manual) {
+                            const reason = 'automatic mounting is disabled in Settings';
+                            if (this.logbookRequireMount) {
+                                this.reader = 'none';
+                                this.mountPoint = '';
+                                this.fallbackReason = reason;
+                            } else {
+                                this.fallback(reason);
+                            }
+                            return false;
+                        }
                         // StopUnit queues the stop. Wait for it to finish before
                         // recreating the transient service with the same name.
                         if (state.activeState === 'deactivating')
@@ -1258,18 +1434,33 @@
                     this.busyLabel = 'Waiting for the snapshot to appear…';
                     const ready = await L.waitForMount(this.mountPoint, {});
                     if (!ready) {
-                        // Not an error the user can act on — the slower reader gets
-                        // them their files, which is what they came for.
-                        // releaseMount() returns undefined when there is nothing
-                        // to release, so it is wrapped rather than .catch()ed.
-                        await Promise.resolve(this.releaseMount()).catch(() => null);
-                        this.fallback('the snapshot did not appear in the mount in time');
+                        // Stop the unit directly: `this.reader` is not yet 'mount',
+                        // so releaseMount() alone would skip stopping it and leak
+                        // the transient service.
+                        await L.unmount(this.repoId, this.mountRoot()).catch(() => null);
+                        const reason = 'the snapshot did not appear in the mount in time';
+                        if (this.logbookRequireMount) {
+                            this.reader = 'none';
+                            this.mountPoint = '';
+                            this.fallbackReason = reason;
+                        } else {
+                            this.fallback(reason);
+                        }
                         return false;
                     }
                     this.reader = 'mount';
                     return true;
                 } catch (e) {
-                    this.fallback((e && e.message) || 'the repository could not be mounted');
+                    if (E && typeof E.logPluginError === 'function')
+                        E.logPluginError('logbook:mount', e);
+                    const reason = (e && e.message) || 'the repository could not be mounted';
+                    if (this.logbookRequireMount) {
+                        this.reader = 'none';
+                        this.mountPoint = '';
+                        this.fallbackReason = reason;
+                    } else {
+                        this.fallback(reason);
+                    }
                     return false;
                 }
             },
@@ -1304,12 +1495,15 @@
                 }
             },
 
-            async loadTree() {
+            async loadTree(opts) {
+                const manual = !!(opts && opts.manual);
                 if (!this.moment) return;
+                if (this.logbookRequireMount && this.reader !== 'mount' && !manual) return;
                 this.beginBusy('Reading the snapshot…');
                 this.error = null;
                 try {
-                    const mounted = await this.ensureMount();
+                    const mounted = this.reader === 'mount' ? true : await this.ensureMount({ manual: manual });
+                    if (this.logbookRequireMount && !mounted) return;
                     this.entries = mounted ? await this.readMounted() : await this.readWithLs();
                     this.rows = treeRowsFor(this.entries, this.badges);
                     this.crumbs = breadcrumbsFor(this.cwd);
@@ -2030,6 +2224,10 @@
 '          <option :value="r.id" x-text="r.id"></option>' +
 '        </template>' +
 '      </select>' +
+'      <button type="button" class="btn btn-sm btn-primary text-nowrap"' +
+'              :disabled="!repoId || busy || mountActionBusy"' +
+'              @click="reader === \'mount\' ? unmountRepository() : mountRepository()"' +
+'              x-text="mountActionBusy ? (reader === \'mount\' ? \'Unmounting…\' : \'Mounting…\') : (reader === \'mount\' ? \'Unmount\' : \'Mount\')"></button>' +
 
 '      <nav aria-label="Snapshot path" class="flex-grow-1">' +
 '        <ol class="breadcrumb mb-0 small">' +
@@ -2149,7 +2347,8 @@
 '          <h3 class="h5" x-text="guidance().title"></h3>' +
 '          <p class="mb-3 mx-auto" style="max-width: 34rem;" x-text="guidance().text"></p>' +
 '          <button type="button" class="btn btn-primary"' +
-'                  @click="tab = guidance().tab"' +
+'                  :disabled="busy || mountActionBusy"' +
+'                  @click="guidance().action === \'mount\' ? mountRepository() : (tab = guidance().tab)"' +
 '                  x-text="guidance().actionLabel"></button>' +
 '        </div>' +
 '      </template>' +

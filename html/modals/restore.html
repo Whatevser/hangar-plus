@@ -67,7 +67,7 @@
                                            type="text" x-model="target" spellcheck="false"
                                            autocomplete="off" placeholder="/var/tmp/hangar-restore">
                                     <button type="button" class="btn btn-outline-secondary"
-                                            :disabled="!recentTargets.length"
+                                            :disabled="recentTargets.length === 0"
                                             :aria-expanded="historyOpen ? 'true' : 'false'"
                                             aria-label="Recent restore destinations"
                                             title="Recent restore destinations"

@@ -271,7 +271,9 @@ test('formFromSettings fills defaults and drops unknown keys', () => {
         mountIdleTimeoutSec: DEFAULTS.mountIdleTimeoutSec,
         notifyOnFailure: DEFAULTS.notifyOnFailure,
         repoSizeMaxAgeHours: DEFAULTS.repoSizeMaxAgeHours,
-        allowLocalAccess: false
+        allowLocalAccess: false,
+        preventAutoMount: false,
+        logbookRequireMount: false
     });
     assert.equal(form.nonsense, undefined);
 });
@@ -282,7 +284,9 @@ test('formFromSettings on null is the shipped defaults', () => {
         mountIdleTimeoutSec: DEFAULTS.mountIdleTimeoutSec,
         notifyOnFailure: DEFAULTS.notifyOnFailure,
         repoSizeMaxAgeHours: DEFAULTS.repoSizeMaxAgeHours,
-        allowLocalAccess: false
+        allowLocalAccess: false,
+        preventAutoMount: false,
+        logbookRequireMount: false
     });
 });
 
@@ -292,9 +296,12 @@ test('settingsFromForm trims and coerces exactly once', () => {
         mountIdleTimeoutSec: '1200',
         notifyOnFailure: 1,
         repoSizeMaxAgeHours: '12',
-        allowLocalAccess: true
+        allowLocalAccess: true,
+        preventAutoMount: true,
+        logbookRequireMount: true
     }), { mountRoot: '/srv/mnt', mountIdleTimeoutSec: 1200, notifyOnFailure: true,
-          repoSizeMaxAgeHours: 12, allowLocalAccess: true });
+          repoSizeMaxAgeHours: 12, allowLocalAccess: true,
+          preventAutoMount: true, logbookRequireMount: true });
 });
 
 test('settingsFromForm keeps an unparseable timeout as null rather than zero', () => {
@@ -304,7 +311,8 @@ test('settingsFromForm keeps an unparseable timeout as null rather than zero', (
 
 test('a form round-trips through settings unchanged', () => {
     const settings = { mountRoot: '/srv/mnt', mountIdleTimeoutSec: 120, notifyOnFailure: false,
-        repoSizeMaxAgeHours: 6, allowLocalAccess: true };
+        repoSizeMaxAgeHours: 6, allowLocalAccess: true,
+        preventAutoMount: true, logbookRequireMount: true };
     const back = UI.settingsFromForm(UI.formFromSettings(settings));
     assert.deepEqual(back, settings);
     assert.equal(UI.isDirty(UI.formFromSettings(settings), settings), false);
@@ -664,7 +672,8 @@ test('save() writes the coerced settings and clears the dirty state', async () =
     assert.equal(await c.save(), true);
     assert.deepEqual(deps.written, [
         { mountRoot: '/srv/mnt', mountIdleTimeoutSec: 1800, notifyOnFailure: false,
-          repoSizeMaxAgeHours: DEFAULTS.repoSizeMaxAgeHours, allowLocalAccess: true }
+          repoSizeMaxAgeHours: DEFAULTS.repoSizeMaxAgeHours, allowLocalAccess: true,
+          preventAutoMount: false, logbookRequireMount: false }
     ]);
     assert.equal(c.dirty(), false);
     assert.equal(c.savedAt, '2026-08-01T09:00:00.000Z');
@@ -1550,4 +1559,113 @@ test('an unparseable interval blocks the save rather than being written as zero'
     assert.equal(c.hasProblem('repoSizeMaxAgeHours'), true);
     assert.equal(await c.save(), false);
     assert.deepEqual(deps.written, []);
+});
+
+// ----------------------------------------- mount options, force unmount & debug
+
+test('preventAutoMount and logbookRequireMount validate, save and render in the form', async () => {
+    assert.ok(UI.fieldProblems({ preventAutoMount: 'yes' }).preventAutoMount.length === 1);
+    assert.ok(UI.fieldProblems({ logbookRequireMount: 'yes' }).logbookRequireMount.length === 1);
+    assert.ok(UI.TEMPLATE.includes('id="hangar-prevent-auto-mount"'));
+    assert.ok(UI.TEMPLATE.includes('id="hangar-logbook-require-mount"'));
+
+    const deps = stubDeps();
+    const c = UI.hangarSettingsUi(deps);
+    await c.load();
+    c.form.preventAutoMount = true;
+    c.form.logbookRequireMount = true;
+    assert.equal(c.dirty(), true);
+    assert.equal(await c.save(), true);
+    assert.equal(deps.written[0].preventAutoMount, true);
+    assert.equal(deps.written[0].logbookRequireMount, true);
+});
+
+test('forceUnmountSnapshots force-unmounts all mounts and notifies Logbook', async () => {
+    const called = [];
+    const dispatched = [];
+    const deps = stubDeps({
+        config: {
+            mergeGlobal: Config.mergeGlobal,
+            readGlobal: () => Promise.resolve(Config.mergeGlobal({ mountRoot: '/srv/mnt' })),
+            writeGlobal: () => Promise.resolve(),
+            listRepos: () => Promise.resolve(['nas'])
+        },
+        logbook: {
+            forceUnmountAll: async (opts) => {
+                called.push(opts);
+                return { units: ['hangar-mount-nas.service'], mountPoints: ['/srv/mnt/nas'], unmounted: ['/srv/mnt/nas'] };
+            }
+        }
+    });
+    const beforeEvent = globalThis.dispatchEvent;
+    const beforeCtor = globalThis.CustomEvent;
+    globalThis.CustomEvent = class { constructor(type, o) { this.type = type; this.detail = o.detail; } };
+    globalThis.dispatchEvent = (ev) => dispatched.push(ev.type);
+    try {
+        const c = UI.hangarSettingsUi(deps);
+        await c.load();
+        assert.equal(await c.forceUnmountSnapshots(), true);
+        assert.equal(called[0].mountRoot, '/srv/mnt');
+        assert.deepEqual(called[0].repoIds, ['nas']);
+        assert.deepEqual(dispatched, ['hangar:force-unmounted']);
+        assert.match(c.remountMessage, /Force-unmounted 1 snapshot mount/);
+        assert.equal(c.remountError, '');
+        assert.equal(c.unmountBusy, false);
+
+        // No mounts found case
+        deps.logbook.forceUnmountAll = async () => ({ units: [], mountPoints: [], unmounted: [] });
+        assert.equal(await c.forceUnmountSnapshots(), true);
+        assert.match(c.remountMessage, /No active snapshot mounts/);
+
+        // Units stopped without active mountpoints case
+        deps.logbook.forceUnmountAll = async () => ({ units: ['hangar-mount-nas.service'], mountPoints: [], unmounted: [] });
+        assert.equal(await c.forceUnmountSnapshots(), true);
+        assert.match(c.remountMessage, /Stopped 1 snapshot mount unit/);
+
+        // Failure case
+        deps.logbook.forceUnmountAll = async () => { throw new Error('dbus denied'); };
+        assert.equal(await c.forceUnmountSnapshots(), false);
+        assert.match(c.remountError, /dbus denied/);
+    } finally {
+        if (beforeEvent === undefined) delete globalThis.dispatchEvent;
+        else globalThis.dispatchEvent = beforeEvent;
+        if (beforeCtor === undefined) delete globalThis.CustomEvent;
+        else globalThis.CustomEvent = beforeCtor;
+        Errors.clearConsoleErrors();
+    }
+});
+
+test('Debug button toggles console error viewer, copies and clears captured errors', async () => {
+    Errors.clearConsoleErrors();
+    const copied = [];
+    const c = UI.hangarSettingsUi(stubDeps({
+        clipboard: { writeText: (t) => { copied.push(t); return Promise.resolve(); } }
+    }));
+
+    assert.equal(c.debugOpen, false);
+    assert.equal(c.debugButtonLabel(), 'Debug');
+    assert.match(c.debugReport(), /No console errors/);
+
+    Errors.recordConsoleError('console.error', ['[hangar] mount failed']);
+    c.refreshDebugErrors();
+    assert.equal(c.debugErrors.length, 1);
+    assert.equal(c.debugButtonLabel(), 'Debug (1)');
+
+    assert.equal(c.toggleDebug(), true);
+    assert.equal(c.debugButtonLabel(), 'Hide debug');
+    assert.match(c.debugReport(), /\[hangar\] mount failed/);
+
+    assert.equal(await c.copyDebugErrors(), true);
+    assert.equal(c.debugCopyState, 'copied');
+    assert.match(copied[0], /\[hangar\] mount failed/);
+
+    c.clearDebugErrors();
+    assert.equal(c.debugErrors.length, 0);
+    assert.equal(c.toggleDebug(), false);
+
+    // Failed clipboard path
+    const c2 = UI.hangarSettingsUi(stubDeps({ clipboard: { writeText: () => Promise.reject(new Error('nope')) } }));
+    assert.equal(await c2.copyDebugErrors(), false);
+    assert.equal(c2.debugCopyState, 'failed');
+    Errors.clearConsoleErrors();
 });

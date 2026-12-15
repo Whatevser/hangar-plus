@@ -83,7 +83,171 @@
         return isHangarError(e) ? e.remediation : null;
     }
 
-    const HangarErrors = { KIND, NON_FATAL, REMEDIATION, create, isHangarError, isFatal, remediationFor };
+    // ---- console / runtime error capture (for Settings -> Debug) ----------
+
+    const MAX_CONSOLE_ERRORS = 200;
+    const consoleErrors = [];
+    let nextErrorId = 1;
+    let captureInstalled = false;
+    let forwardingError = false;
+
+    function redactText(text) {
+        const S = root.HangarSecrets;
+        if (S && typeof S.redact === 'function') {
+            try { return S.redact(text); } catch (_e) { /* fall through */ }
+        }
+        return text;
+    }
+
+    function formatConsoleArg(arg) {
+        if (arg === null) return 'null';
+        if (arg === undefined) return 'undefined';
+        if (typeof arg === 'string') return arg;
+        if (arg instanceof Error) {
+            const head = (arg.name || 'Error') + (arg.message ? ': ' + arg.message : '');
+            return head;
+        }
+        if (typeof arg === 'object') {
+            if (typeof arg.message === 'string' && arg.message !== '') {
+                const prefix = typeof arg.name === 'string' && arg.name ? arg.name + ': ' : '';
+                const problem = typeof arg.problem === 'string' && arg.problem ? ' (' + arg.problem + ')' : '';
+                return prefix + arg.message + problem;
+            }
+            try { return JSON.stringify(arg); } catch (_e) { /* circular */ }
+        }
+        try { return String(arg); } catch (_e) { return '[unprintable]'; }
+    }
+
+    function extractStack(args) {
+        for (let i = 0; i < args.length; i++) {
+            const a = args[i];
+            if (a && typeof a === 'object' && typeof a.stack === 'string' && a.stack.trim() !== '')
+                return a.stack.trim();
+        }
+        return '';
+    }
+
+    function notifyConsoleError(entry) {
+        if (typeof root.dispatchEvent === 'function' && typeof root.CustomEvent === 'function') {
+            try {
+                root.dispatchEvent(new root.CustomEvent('hangar:console-error', { detail: entry }));
+            } catch (_e) { /* ignore dispatch errors in synthetic environments */ }
+        }
+    }
+
+    function recordConsoleError(source, args, opts) {
+        const list = Array.isArray(args) ? args : [args];
+        const o = opts || {};
+        const message = redactText(list.map(formatConsoleArg).filter(Boolean).join(' ') || 'Unknown error');
+        const stack = redactText(o.stack !== undefined ? String(o.stack || '') : extractStack(list));
+        const entry = {
+            id: nextErrorId++,
+            time: typeof o.time === 'string' && o.time ? o.time : new Date().toISOString(),
+            source: String(source || 'console.error'),
+            message: message,
+            stack: stack
+        };
+        consoleErrors.push(entry);
+        if (consoleErrors.length > MAX_CONSOLE_ERRORS)
+            consoleErrors.splice(0, consoleErrors.length - MAX_CONSOLE_ERRORS);
+        notifyConsoleError(entry);
+        return entry;
+    }
+
+    function logPluginError(context, err) {
+        const label = context ? '[hangar:' + context + ']' : '[hangar]';
+        const args = err === undefined ? [label] : [label, err];
+        const entry = recordConsoleError('plugin', args);
+        if (typeof root.document !== 'undefined' && root.console && typeof root.console.error === 'function') {
+            forwardingError = true;
+            try {
+                root.console.error.apply(root.console, args);
+            } finally {
+                forwardingError = false;
+            }
+        }
+        return entry;
+    }
+
+    function getConsoleErrors() {
+        return consoleErrors.slice();
+    }
+
+    function clearConsoleErrors() {
+        consoleErrors.length = 0;
+        notifyConsoleError(null);
+    }
+
+    function formatConsoleErrors(entries) {
+        const list = Array.isArray(entries) ? entries : consoleErrors;
+        if (!list.length) return 'No console errors captured in this session.';
+        return list.map(function (e) {
+            const header = '[' + (e.time || 'unknown') + '] [' + (e.source || 'console.error') + '] ' + (e.message || '');
+            return e.stack ? header + '\n' + e.stack : header;
+        }).join('\n\n') + '\n';
+    }
+
+    function installConsoleCapture(target) {
+        const host = target || root;
+        if (!host) return function () {};
+        if (host === root && captureInstalled) return function () {};
+
+        const con = host.console;
+        const origError = con && typeof con.error === 'function' ? con.error : null;
+        let wrappedError = null;
+
+        if (origError) {
+            wrappedError = function () {
+                const args = Array.prototype.slice.call(arguments);
+                if (!forwardingError) recordConsoleError('console.error', args);
+                return origError.apply(con, args);
+            };
+            con.error = wrappedError;
+        }
+
+        const onError = function (ev) {
+            const err = ev && ev.error;
+            const msg = (ev && ev.message) || (err && err.message) || 'Uncaught error';
+            const loc = ev && ev.filename ? ' (' + ev.filename + (ev.lineno ? ':' + ev.lineno : '') + ')' : '';
+            recordConsoleError('window.error', [msg + loc], {
+                stack: err && err.stack ? err.stack : ''
+            });
+        };
+
+        const onRejection = function (ev) {
+            const reason = ev && ev.reason;
+            recordConsoleError('unhandledrejection',
+                reason !== undefined ? [reason] : ['Unhandled promise rejection']);
+        };
+
+        if (typeof host.addEventListener === 'function') {
+            host.addEventListener('error', onError);
+            host.addEventListener('unhandledrejection', onRejection);
+        }
+
+        if (host === root) captureInstalled = true;
+
+        return function uninstall() {
+            if (origError && con && con.error === wrappedError) con.error = origError;
+            if (typeof host.removeEventListener === 'function') {
+                host.removeEventListener('error', onError);
+                host.removeEventListener('unhandledrejection', onRejection);
+            }
+            if (host === root) captureInstalled = false;
+        };
+    }
+
+    if (typeof root.window !== 'undefined' && typeof root.document !== 'undefined') {
+        installConsoleCapture(root);
+    }
+
+    const HangarErrors = {
+        KIND, NON_FATAL, REMEDIATION, MAX_CONSOLE_ERRORS,
+        create, isHangarError, isFatal, remediationFor,
+        formatConsoleArg, recordConsoleError, logPluginError,
+        getConsoleErrors, clearConsoleErrors, formatConsoleErrors,
+        installConsoleCapture
+    };
     root.HangarErrors = HangarErrors;
     if (typeof module !== 'undefined' && module.exports) module.exports = HangarErrors;
 })(typeof window !== 'undefined' ? window : globalThis);

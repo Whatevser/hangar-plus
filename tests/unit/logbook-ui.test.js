@@ -1811,7 +1811,8 @@ test('the dialog reports a plan it cannot build without a destructive fallback',
 // --- accessibility ---------------------------------------------------------
 
 function tagsWithClick(html) {
-    return [...html.matchAll(/<([a-zA-Z-]+)[^>]*?@click/g)].map((m) => m[1].toLowerCase());
+    // @click.outside is a popover dismiss listener, not an interactive click target.
+    return [...html.matchAll(/<([a-zA-Z-]+)[^>]*?@click(?!\.outside\b)/g)].map((m) => m[1].toLowerCase());
 }
 
 test('every click target in the screen is a real button', () => {
@@ -2224,4 +2225,117 @@ test('Logbook action colors and abort behavior are consistent', () => {
     assert.ok(html.includes('btn-outline-danger'), 'delete remains red');
     assert.ok(!html.includes('btn-outline-secondary'), 'neutral Logbook actions should be blue');
 });
+
+// --- preventAutoMount, logbookRequireMount & Mount/Unmount button -----------
+
+test('preventAutoMount skips automatic L.mount() while manual Mount button still mounts', async () => {
+    const c = attached();
+    c.applyMountSettings({ preventAutoMount: true, logbookRequireMount: false });
+    let mountCalls = 0;
+    await withPatched(Core, {
+        isMounted: async () => ({ mounted: false }),
+        mount: async () => { mountCalls += 1; },
+        waitForMount: async () => true
+    }, async () => {
+        // Automatic call must NOT mount
+        assert.equal(await c.ensureMount(), false);
+        assert.equal(mountCalls, 0);
+        assert.equal(c.reader, 'ls');
+        assert.match(c.fallbackReason, /automatic mounting is disabled/i);
+
+        // Explicit Mount button call DOES mount
+        c.loadSnapshots = async () => {};
+        assert.equal(await c.mountRepository(), true);
+        assert.equal(mountCalls, 1);
+        assert.equal(c.reader, 'mount');
+        assert.match(c.notice, /Mounted at/);
+        c.clearIdle();
+    });
+});
+
+test('logbookRequireMount blocks all restic loading until the repository is mounted', async () => {
+    const c = attached();
+    c.applyMountSettings({ preventAutoMount: true, logbookRequireMount: true });
+    let spawned = 0;
+
+    await withCockpit(() => { spawned += 1; return Promise.resolve(''); }, async () => {
+        await withPatched(Core, {
+            isMounted: async () => ({ mounted: false }),
+            mount: async () => { spawned += 1; },
+            waitForMount: async () => true
+        }, async () => {
+            await c.selectRepo('nas');
+            await c.loadSnapshots();
+            await c.refreshOnShow();
+            c.moment = { id: 'a'.repeat(64), shortId: 'aaaaaaaa' };
+            await c.loadBadges();
+            assert.equal(await c.loadMomentStats(), false);
+            await c.loadTree();
+            assert.equal(spawned, 0, 'nothing in Logbook may touch restic or mount while unmounted');
+            const g = c.guidance();
+            assert.equal(g.reason, 'not-mounted');
+            assert.equal(g.action, 'mount');
+            assert.equal(g.actionLabel, 'Mount repository');
+        });
+    });
+});
+
+test('unmountRepository releases the mount and clears loaded content when logbookRequireMount is on', async () => {
+    const c = attached();
+    c.applyMountSettings({ preventAutoMount: true, logbookRequireMount: true });
+    c.reader = 'mount';
+    c.mountPoint = '/run/hangar/mnt/nas';
+    c.snapshots = [{ id: 'a'.repeat(64) }];
+    c.rows = [{ name: 'file.txt', path: '/file.txt' }];
+    let unmounted = 0;
+
+    await withPatched(Core, {
+        unmount: async () => { unmounted += 1; }
+    }, async () => {
+        assert.equal(await c.unmountRepository(), true);
+        assert.equal(unmounted, 1);
+        assert.equal(c.reader, 'none');
+        assert.equal(c.mountPoint, '');
+        assert.deepEqual(c.snapshots, []);
+        assert.deepEqual(c.rows, []);
+        assert.equal(c.guidance().reason, 'not-mounted');
+    });
+});
+
+test('mountIdleTimeoutSec = 0 disables the idle timer and preserves mount across tab switches', async () => {
+    const c = attached();
+    c.applyMountSettings({ mountIdleTimeoutSec: 0 });
+    assert.equal(c.idleSec, 0);
+    c.touchIdle();
+    assert.equal(c._idle, null);
+
+    let released = 0;
+    c.releaseMount = () => { released += 1; };
+    c.visible = true;
+    c.onScreenChange('settings');
+    assert.equal(released, 0, 'leaving tab must not unmount when idle timeout is 0');
+});
+
+test('syncMountState discovers an already-mounted repo without starting a new mount', async () => {
+    const c = attached();
+    c.applyMountSettings({ preventAutoMount: true, logbookRequireMount: true });
+    let mountedCalled = false;
+    await withPatched(Core, {
+        isMounted: async () => ({ mounted: true }),
+        mount: async () => { mountedCalled = true; },
+        waitForMount: async () => true
+    }, async () => {
+        assert.equal(await c.syncMountState(), true);
+        assert.equal(mountedCalled, false);
+        assert.equal(c.reader, 'mount');
+        assert.equal(c.mountPoint, '/run/hangar/mnt/nas');
+    });
+});
+
+test('Logbook template renders the Mount/Unmount button', () => {
+    const html = UI.template();
+    assert.ok(html.includes('mountRepository()'));
+    assert.ok(html.includes('unmountRepository()'));
+});
+
 
